@@ -1,2 +1,123 @@
 # badapple
-Play Bad Apple!! in the terminal as adaptive black-and-white block art with synchronized audio (Rust CLI)
+
+端末で `badapple` と打つと、**Bad Apple!!** を端末サイズに合わせた白黒の四角で再生する Rust 製 CLI です。音声も同時に再生され、映像と同期します。
+
+```
+$ badapple
+初回の動画取得をしています（1度だけ）: https://www.youtube.com/watch?v=FtutLA63Cp8
+[■■■■■■■□■□■■■□■■■■■■■]  ← 端末いっぱいの白黒四角で再生
+```
+
+- 端末の桁数・行数から、動画のアスペクト比を崩さない最大の解像度を自動計算します（1 ピクセル＝横 2 文字 × 縦 1 行の四角）。
+- リサイズにも追従します。
+- 音声は `ffmpeg` で WAV に抽出して `rodio` で再生します。
+- 動画・音声・抽出フレームはリポジトリに含めません（初回にローカルへ取得してキャッシュします）。
+
+## 必要なツール
+
+| ツール | 用途 |
+| --- | --- |
+| [`ffmpeg`](https://ffmpeg.org/)（`ffprobe` 含む） | フレーム抽出・音声の WAV 化・動画のアスペクト比取得 |
+| [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) | 初回の動画取得（`--file` を使う場合は不要） |
+
+導入例:
+
+```bash
+# Windows
+winget install Gyan.FFmpeg
+winget install yt-dlp.yt-dlp
+
+# macOS
+brew install ffmpeg yt-dlp
+
+# Ubuntu / Debian
+sudo apt install ffmpeg
+uv tool install yt-dlp
+```
+
+導入後は `ffmpeg -version` と `yt-dlp --version` で確認してください。見つからない場合は、実行時に導入方法を表示して終了します。
+
+## インストール
+
+```bash
+cargo install --path .
+```
+
+`badapple` コマンドとして起動できます。
+
+## 使い方
+
+```bash
+badapple                                  # キャッシュがあれば即再生、初回は取得してから再生
+badapple --file ~/Videos/bad_apple.mp4    # ローカル動画を直接再生
+badapple --no-audio                       # 映像だけ
+badapple --refresh                        # キャッシュを取り直す
+badapple --url "https://www.youtube.com/watch?v=..."   # 取得元を変える
+BADAPPLE_URL="https://..." badapple       # 環境変数でも指定できる
+```
+
+### オプション
+
+| オプション | 既定 | 説明 |
+| --- | --- | --- |
+| `--file <PATH>` | なし | 任意のローカル動画を再生（キャッシュ・ネット取得を使わない） |
+| `--url <URL>` | 元の Bad Apple!! | 取得元 URL。環境変数 `BADAPPLE_URL` でも指定可 |
+| `--fps <F64>` | `30.0` | 再生フレームレート |
+| `--threshold <U8>` | `128` | 白黒二値化のしきい値（`0..=255`、大きいほど黒が増える） |
+| `--no-audio` | 無効 | 音声なしで再生 |
+| `--volume <F32>` | `0.4` | 初期音量（`0.0..=1.0`） |
+| `--refresh` | 無効 | キャッシュを削除して取得し直す（`--file` とは併用不可） |
+
+### キー操作
+
+| キー | 動作 |
+| --- | --- |
+| `q` / `Esc` / `Ctrl+C` | 即時停止（音声停止・端末復元） |
+| `Space` | 一時停止 / 再開（映像・音声とも） |
+| `m` | ミュート切替 |
+| `+` / `Up` | 音量を上げる（0.0〜1.0 にクランプ） |
+| `-` / `Down` | 音量を下げる（0.0〜1.0 にクランプ） |
+
+## キャッシュ
+
+- 保存先: `$XDG_DATA_HOME/badapple`（未設定なら OS 標準のデータディレクトリ、例: `~/.local/share/badapple`、Windows は `%APPDATA%\badapple`）。
+- 中身: 取得した動画（`video.mp4` など）と抽出した音声（`audio.wav`）。
+- 初回だけ `yt-dlp` で動画を取得し、`ffmpeg` で WAV を抽出します。2 回目以降はキャッシュから即再生します。
+- `--refresh` で取り直せます。キャッシュは `.gitignore` 済みで、リポジトリには入りません。
+
+## 動きの仕組み
+
+1. `ffprobe` で動画のアスペクト比を測る（失敗時は 4:3）。
+2. `crossterm::terminal::size()` の桁数・行数から、`(grid_w, grid_h)` を計算する。1 ピクセル = 横 2 文字 × 縦 1 行。
+3. `ffmpeg` から 320 幅のグレースケール生フレーム（`rawvideo` / `gray`）を流し、描画解像度へ縮小＋二値化する。
+4. しきい値以上のピクセルを白、それ以外を黒の背景色で「2 文字分の空白」として描画する（Alternate Screen・カーソル非表示）。
+5. 再生位置（一時停止を除く経過時間）と `frame_index / fps` を比べ、遅れていればフレームを捨て、進んでいればスリープして音ズレを抑える。
+6. 終了・`Ctrl+C`・パニック時も、RAII ガードで端末状態（Alternate Screen・カーソル・行折り返し・raw モード）を戻す。
+
+## 開発
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+CI（GitHub Actions、ワークフロー名 `ci`）で fmt / clippy / test を実行します。
+
+テストは解像度・アスペクト比の計算、グレースケール→白黒四角の変換と二値化、キャッシュパスの解決、フレーム同期、CLI 引数パース、キー割り当てを対象にしています。
+
+### 動作確認の例（テスト動画はリポジトリ外に作る）
+
+```bash
+ffmpeg -y -f lavfi -i "testsrc=size=320x240:rate=30:duration=1" -c:v libx264 -pix_fmt yuv420p /tmp/test.mp4
+cargo run -- --file /tmp/test.mp4 --no-audio
+```
+
+## 注意
+
+- 元動画・音声は各自の環境で取得するもので、このリポジトリには含まれません。取得元の利用条件に従ってください。
+- 音量は既定で低め（`0.4`）です。イヤホン使用時は注意してください。
+
+## ライセンス
+
+MIT

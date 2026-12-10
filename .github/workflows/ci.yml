@@ -1,0 +1,62 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install audio build dependencies
+        run: |
+          sudo apt-get update
+          if ! sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config; then
+            echo "::warning::apt install failed, refreshing package lists and retrying"
+            sudo rm -rf /var/lib/apt/lists/*
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+          fi
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install audio build dependencies
+        run: |
+          sudo apt-get update
+          if ! sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config; then
+            echo "::warning::apt install failed, refreshing package lists and retrying"
+            sudo rm -rf /var/lib/apt/lists/*
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+          fi
+      - run: cargo test --all-targets
