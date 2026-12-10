@@ -1,0 +1,23 @@
+[package]
+name = "badapple"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Play Bad Apple!! as terminal-sized black and white squares, with synchronized audio"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/NOZY-jp/badapple"
+keywords = ["cli", "terminal", "video", "tui"]
+categories = ["command-line-utilities", "multimedia"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.28"
+dirs = "5.0"
+rodio = "0.20"
+tempfile = "3.13"
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,19 @@
+/target/
+
+# 元動画・音声・抽出フレームは絶対にコミットしない（public リポジトリ）
+*.mp4
+*.webm
+*.mkv
+*.mov
+*.avi
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.raw
+*.gray
+/frames/
+/cache/
+/badapple-cache/
+
+.env
