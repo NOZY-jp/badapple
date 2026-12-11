@@ -73,22 +73,24 @@ fn prepare_sources(cli: &Cli) -> Result<Sources> {
         std::fs::remove_dir_all(&dir)
             .with_context(|| format!("キャッシュを消せませんでした: {}", dir.display()))?;
     }
-    let video = match cache::find_video(&dir) {
-        Some(path) => path,
-        None => {
-            media::download(&cli.source_url(), &dir)?;
-            cache::find_video(&dir).ok_or_else(|| {
-                anyhow!(
-                    "取得した動画がキャッシュに見つかりません。yt-dlp の出力を確認してください: {}",
-                    dir.display()
-                )
-            })?
-        }
+    // Reuse the cache only when it came from the URL this run asked for; a
+    // legacy cache with no source record is fine for the default URL.
+    let requested = cli.source_url();
+    let reused = cache::cache_hit(&dir, &requested, cli::DEFAULT_URL);
+    let video = if reused {
+        cache::find_video(&dir).ok_or_else(|| {
+            anyhow!(
+                "キャッシュの動画を見つけられませんでした: {}",
+                dir.display()
+            )
+        })?
+    } else {
+        media::download_replacing(&requested, &dir)?
     };
     let mut wav = None;
     if !cli.no_audio {
         let path = cache::audio_path(&dir);
-        if !cache::is_cached(&dir) {
+        if cache::audio_needs_extract(reused, cache::is_cached(&dir)) {
             media::extract_wav(&video, &path)?;
         }
         wav = Some(path);
