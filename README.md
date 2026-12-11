@@ -9,6 +9,7 @@ $ badapple
 ```
 
 - 端末の桁数・行数から、動画のアスペクト比を崩さない最大の解像度を自動計算します（1 ピクセル＝横 2 文字 × 縦 1 行の四角）。
+- 既定は軽量なモノクロ再生（グレースケール 1 バイト／ピクセル）。`--color` を付けたときだけ、動画本来の色で描画します。
 - リサイズにも追従します。
 - 音声は `ffmpeg` で WAV に抽出して `rodio` で再生します。
 - 動画・音声・抽出フレームはリポジトリに含めません（初回にローカルへ取得してキャッシュします）。
@@ -51,6 +52,7 @@ cargo install --path .
 badapple                                  # キャッシュがあれば即再生、初回は取得してから再生
 badapple --file ~/Videos/bad_apple.mp4    # ローカル動画を直接再生
 badapple --no-audio                       # 映像だけ
+badapple --color                          # カラー再生（指定したときだけ重い処理）
 badapple --refresh                        # キャッシュを取り直す
 badapple --url "https://www.youtube.com/watch?v=..."   # 取得元を変える
 BADAPPLE_URL="https://..." badapple       # 環境変数でも指定できる
@@ -63,7 +65,8 @@ BADAPPLE_URL="https://..." badapple       # 環境変数でも指定できる
 | `--file <PATH>` | なし | 任意のローカル動画を再生（キャッシュ・ネット取得を使わない） |
 | `--url <URL>` | 元の Bad Apple!! | 取得元 URL。環境変数 `BADAPPLE_URL` でも指定可 |
 | `--fps <F64>` | `30.0` | 再生フレームレート |
-| `--threshold <U8>` | `128` | 白黒二値化のしきい値（`0..=255`、大きいほど黒が増える） |
+| `--threshold <U8>` | `128` | 白黒二値化のしきい値（`0..=255`、大きいほど黒が増える。モノクロ再生時のみ有効） |
+| `--color` | 無効 | 動画本来の色（24bit カラー）で再生。既定のモノクロより負荷が高い |
 | `--no-audio` | 無効 | 音声なしで再生 |
 | `--volume <F32>` | `0.4` | 初期音量（`0.0..=1.0`） |
 | `--refresh` | 無効 | キャッシュを削除して取得し直す（`--file` とは併用不可） |
@@ -89,8 +92,8 @@ BADAPPLE_URL="https://..." badapple       # 環境変数でも指定できる
 
 1. `ffprobe` で動画のアスペクト比を測る（失敗時は 4:3）。
 2. `crossterm::terminal::size()` の桁数・行数から、`(grid_w, grid_h)` を計算する。1 ピクセル = 横 2 文字 × 縦 1 行。
-3. `ffmpeg` から 320 幅のグレースケール生フレーム（`rawvideo` / `gray`）を流し、描画解像度へ縮小＋二値化する。
-4. しきい値以上のピクセルを白、それ以外を黒の背景色で「2 文字分の空白」として描画する（Alternate Screen・カーソル非表示）。
+3. `ffmpeg` から 320 幅の生フレーム（`rawvideo`）を流し、描画解像度へ縮小＋二値化する。既定はグレースケール（`-pix_fmt gray`、1 ピクセル 1 バイト）、`--color` 指定時のみ RGB（`-pix_fmt rgb24`、1 ピクセル 3 バイト）。
+4. しきい値以上のピクセルを白、それ以外を黒の背景色で「2 文字分の空白」として描画する（Alternate Screen・カーソル非表示）。`--color` 時は各ピクセルの 24bit 背景色（`\x1b[48;2;R;G;Bm`）で描画し、同じ色が続く区間はエスケープを省略する。
 5. 再生位置（一時停止を除く経過時間）と `frame_index / fps` を比べ、遅れていればフレームを捨て、進んでいればスリープして音ズレを抑える。
 6. 終了・`Ctrl+C`・パニック時も、RAII ガードで端末状態（Alternate Screen・カーソル・行折り返し・raw モード）を戻す。
 
@@ -104,13 +107,14 @@ cargo test
 
 CI（GitHub Actions、ワークフロー名 `ci`）で fmt / clippy / test を実行します。
 
-テストは解像度・アスペクト比の計算、グレースケール→白黒四角の変換と二値化、キャッシュパスの解決、フレーム同期、CLI 引数パース、キー割り当てを対象にしています。
+テストは解像度・アスペクト比の計算、グレースケール→白黒四角の変換と二値化、RGB のボックス平均リサイズと 24bit カラー描画、キャッシュパスの解決、フレーム同期、CLI 引数パース、キー割り当てを対象にしています。
 
 ### 動作確認の例（テスト動画はリポジトリ外に作る）
 
 ```bash
 ffmpeg -y -f lavfi -i "testsrc=size=320x240:rate=30:duration=1" -c:v libx264 -pix_fmt yuv420p /tmp/test.mp4
-cargo run -- --file /tmp/test.mp4 --no-audio
+cargo run -- --file /tmp/test.mp4 --no-audio           # モノクロ
+cargo run -- --file /tmp/test.mp4 --no-audio --color   # カラー
 ```
 
 ## 注意
