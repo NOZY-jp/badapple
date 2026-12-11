@@ -10,6 +10,48 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 /// enough to keep detail.
 pub const EXTRACT_WIDTH: u32 = 320;
 
+/// Raw frame pixel format asked of ffmpeg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum PixelFormat {
+    /// One byte per pixel: the light default used for monochrome playback.
+    Gray,
+    /// Three bytes per pixel: only requested when `--color` is given.
+    Rgb24,
+}
+
+impl PixelFormat {
+    /// The format the color flag asks for.
+    pub const fn from_color(color: bool) -> Self {
+        if color {
+            Self::Rgb24
+        } else {
+            Self::Gray
+        }
+    }
+
+    /// The `ffmpeg -pix_fmt` name.
+    pub const fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Gray => "gray",
+            Self::Rgb24 => "rgb24",
+        }
+    }
+
+    /// Bytes one pixel occupies in the raw stream.
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::Rgb24 => 3,
+        }
+    }
+}
+
+/// Bytes in one raw frame of `width` x `height` pixels.
+pub fn frame_len(width: u32, height: u32, format: PixelFormat) -> usize {
+    width as usize * height as usize * format.bytes_per_pixel()
+}
+
 /// Hint printed when a required external tool is missing.
 pub fn missing_tool_hint(tool: &str) -> String {
     let install = match tool {
@@ -74,8 +116,14 @@ pub fn probe_args(path: &Path) -> Vec<String> {
     ]
 }
 
-/// Arguments for the frame stream: grayscale raw video at `fps` to stdout.
-pub fn frame_args(path: &Path, width: u32, height: u32, fps: f64) -> Vec<String> {
+/// Arguments for the frame stream: raw video at `fps` to stdout.
+pub fn frame_args(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: f64,
+    format: PixelFormat,
+) -> Vec<String> {
     vec![
         "-nostdin".into(),
         "-v".into(),
@@ -90,7 +138,7 @@ pub fn frame_args(path: &Path, width: u32, height: u32, fps: f64) -> Vec<String>
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
-        "gray".into(),
+        format.ffmpeg_name().into(),
         "-".into(),
     ]
 }
@@ -195,21 +243,28 @@ pub fn extract_wav(path: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Streaming grayscale frames out of ffmpeg's stdout.
+/// Streaming raw frames out of ffmpeg's stdout, in `PixelFormat`.
 pub struct FrameStream {
     child: Child,
     stdout: BufReader<ChildStdout>,
     stderr: Option<std::thread::JoinHandle<String>>,
     width: u32,
     height: u32,
+    format: PixelFormat,
 }
 
 impl FrameStream {
-    /// Start `ffmpeg` and stream gray frames of `width` x `height`.
-    pub fn spawn(path: &Path, width: u32, height: u32, fps: f64) -> Result<Self> {
+    /// Start `ffmpeg` and stream frames of `width` x `height` in `format`.
+    pub fn spawn(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        format: PixelFormat,
+    ) -> Result<Self> {
         let mut command = Command::new("ffmpeg");
         command
-            .args(frame_args(path, width, height, fps))
+            .args(frame_args(path, width, height, fps, format))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -235,16 +290,22 @@ impl FrameStream {
         });
         Ok(Self {
             child,
-            stdout: BufReader::with_capacity(width as usize * height as usize * 2, stdout),
+            stdout: BufReader::with_capacity(frame_len(width, height, format) * 2, stdout),
             stderr: Some(stderr),
             width,
             height,
+            format,
         })
+    }
+
+    /// Bytes one frame of this stream occupies.
+    pub fn frame_len(&self) -> usize {
+        frame_len(self.width, self.height, self.format)
     }
 
     /// Read the next frame, or `None` at the end of the video.
     pub fn read_frame(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut frame = vec![0u8; self.width as usize * self.height as usize];
+        let mut frame = vec![0u8; self.frame_len()];
         match self.stdout.read_exact(&mut frame) {
             Ok(()) => Ok(Some(frame)),
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(None),
@@ -310,13 +371,36 @@ mod tests {
 
     #[test]
     fn frame_args_request_gray_rawvideo() {
-        let args = frame_args(Path::new("in.mp4"), 320, 240, 30.0);
+        let args = frame_args(Path::new("in.mp4"), 320, 240, 30.0, PixelFormat::Gray);
         let joined = args.join(" ");
         assert!(joined.contains("-i in.mp4"));
         assert!(joined.contains("scale=320:240"));
         assert!(joined.contains("rawvideo"));
         assert!(joined.contains("-pix_fmt gray"));
         assert!(args.last().unwrap() == "-");
+    }
+
+    #[test]
+    fn frame_args_request_rgb24_in_color_mode() {
+        let args = frame_args(Path::new("in.mp4"), 320, 240, 30.0, PixelFormat::Rgb24);
+        let joined = args.join(" ");
+        assert!(joined.contains("-pix_fmt rgb24"), "args: {joined}");
+        assert!(!joined.contains("gray"), "args: {joined}");
+        assert!(joined.contains("scale=320:240"));
+    }
+
+    #[test]
+    fn pixel_format_follows_the_color_flag() {
+        assert_eq!(PixelFormat::from_color(false), PixelFormat::Gray);
+        assert_eq!(PixelFormat::from_color(true), PixelFormat::Rgb24);
+        assert_eq!(PixelFormat::Gray.ffmpeg_name(), "gray");
+        assert_eq!(PixelFormat::Rgb24.ffmpeg_name(), "rgb24");
+    }
+
+    #[test]
+    fn frame_len_matches_pixel_format() {
+        assert_eq!(frame_len(320, 240, PixelFormat::Gray), 320 * 240);
+        assert_eq!(frame_len(320, 240, PixelFormat::Rgb24), 320 * 240 * 3);
     }
 
     #[test]

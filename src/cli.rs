@@ -70,9 +70,13 @@ pub struct Cli {
     #[arg(long, default_value_t = DEFAULT_FPS, value_name = "FPS", value_parser = parse_fps)]
     pub fps: f64,
 
-    /// 白黒二値化のしきい値（0..=255）
+    /// 白黒二値化のしきい値（0..=255、モノクロ再生時のみ有効）
     #[arg(long, default_value_t = DEFAULT_THRESHOLD, value_name = "0-255")]
     pub threshold: u8,
+
+    /// 動画本来の色で再生する（既定は軽量なモノクロ）
+    #[arg(long)]
+    pub color: bool,
 
     /// 音声なしで再生する
     #[arg(long)]
@@ -94,7 +98,8 @@ impl Cli {
         resolve_url(self.url.as_deref(), from_env.as_deref())
     }
 
-    /// Reject option combinations that cannot work.
+    /// Reject option combinations that cannot work. `--threshold` is not an
+    /// error with `--color`: it is simply unused, so the flag stays combinable.
     pub fn validate(&self) -> Result<()> {
         if self.file.is_some() && self.refresh {
             bail!("--refresh は --file と一緒に使えません（--file はキャッシュを使わないため）");
@@ -118,6 +123,7 @@ mod tests {
         assert!(cli.url.is_none());
         assert_eq!(cli.fps, 30.0);
         assert_eq!(cli.threshold, 128);
+        assert!(!cli.color);
         assert!(!cli.no_audio);
         assert_eq!(cli.volume, 0.4);
         assert!(!cli.refresh);
@@ -185,6 +191,42 @@ mod tests {
         assert!(parse(&["--threshold", "256"]).is_err());
         assert_eq!(parse(&["--threshold", "0"]).unwrap().threshold, 0);
         assert_eq!(parse(&["--threshold", "255"]).unwrap().threshold, 255);
+    }
+
+    #[test]
+    fn color_is_off_by_default() {
+        assert!(!parse(&[]).unwrap().color);
+    }
+
+    #[test]
+    fn color_flag_turns_color_on() {
+        assert!(parse(&["--color"]).unwrap().color);
+    }
+
+    #[test]
+    fn threshold_is_accepted_and_ignored_with_color() {
+        let cli = parse(&["--color", "--threshold", "200"]).unwrap();
+        assert!(cli.color);
+        assert_eq!(cli.threshold, 200);
+        assert!(
+            cli.validate().is_ok(),
+            "--color must not turn --threshold into an error"
+        );
+    }
+
+    #[test]
+    fn help_documents_color_and_monochrome_threshold() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("--color"), "help must list --color: {help}");
+        let threshold_line = help
+            .lines()
+            .find(|line| line.contains("--threshold"))
+            .expect("help must list --threshold");
+        assert!(
+            threshold_line.contains("モノクロ"),
+            "threshold help must say it is monochrome only: {threshold_line}"
+        );
     }
 
     #[test]

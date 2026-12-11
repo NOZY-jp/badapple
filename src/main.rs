@@ -174,9 +174,30 @@ fn apply_command(
     true
 }
 
+/// Turn one raw frame into the ANSI text for the current grid. The monochrome
+/// path never touches RGB data: only the color flag allocates a color buffer.
+fn frame_text(
+    frame: &[u8],
+    frame_w: usize,
+    frame_h: usize,
+    grid_w: usize,
+    grid_h: usize,
+    color: bool,
+    threshold: u8,
+) -> String {
+    if color {
+        let rgb = screen::resize_rgb(frame, frame_w, frame_h, grid_w, grid_h);
+        screen::render_color(&rgb, grid_w, grid_h)
+    } else {
+        let grid = screen::to_grid(frame, frame_w, frame_h, grid_w, grid_h, threshold);
+        screen::render(&grid, grid_w, grid_h)
+    }
+}
+
 fn play(cli: &Cli, sources: &Sources, aspect: f64) -> Result<()> {
     let (frame_w, frame_h) = media::extract_dimensions(aspect);
-    let mut frames = media::FrameStream::spawn(&sources.video, frame_w, frame_h, cli.fps)?;
+    let format = media::PixelFormat::from_color(cli.color);
+    let mut frames = media::FrameStream::spawn(&sources.video, frame_w, frame_h, cli.fps, format)?;
 
     let mut terminal = term::Terminal::new()?;
     let (cols, rows) = terminal.size();
@@ -266,16 +287,16 @@ fn play(cli: &Cli, sources: &Sources, aspect: f64) -> Result<()> {
         let Some(frame) = frames.read_frame()? else {
             break;
         };
-        let grid = screen::to_grid(
+        buffer.clear();
+        buffer.push_str(&frame_text(
             &frame,
             frame_w as usize,
             frame_h as usize,
             grid_w as usize,
             grid_h as usize,
+            cli.color,
             cli.threshold,
-        );
-        buffer.clear();
-        buffer.push_str(&screen::render(&grid, grid_w as usize, grid_h as usize));
+        ));
         stdout
             .write_all(buffer.as_bytes())
             .context("端末への描画に失敗しました")?;
@@ -331,6 +352,34 @@ mod tests {
             assert_eq!(key_command(&key(code)), KeyCommand::VolumeDown);
         }
         assert_eq!(key_command(&key(KeyCode::Char('x'))), KeyCommand::Ignore);
+    }
+
+    #[test]
+    fn monochrome_frames_stay_256_color() {
+        let frame = vec![128u8; 4 * 4];
+        let out = frame_text(&frame, 4, 4, 2, 2, false, 128);
+        assert!(!out.contains("\x1b[48;2;"), "mono must stay 256-color");
+        assert!(out.contains("\x1b[48;5;"));
+    }
+
+    #[test]
+    fn color_frames_use_truecolor_backgrounds() {
+        let frame = vec![200u8; 4 * 4 * 3];
+        let out = frame_text(&frame, 4, 4, 2, 2, true, 128);
+        assert!(out.contains("\x1b[48;2;200;200;200m"), "out: {out:?}");
+        assert!(!out.contains("\x1b[48;5;"));
+    }
+
+    #[test]
+    fn color_flag_selects_the_rgb24_stream() {
+        assert_eq!(
+            media::PixelFormat::from_color(false),
+            media::PixelFormat::Gray
+        );
+        assert_eq!(
+            media::PixelFormat::from_color(true),
+            media::PixelFormat::Rgb24
+        );
     }
 
     #[test]
