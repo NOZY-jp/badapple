@@ -214,7 +214,7 @@ pub fn probe_aspect(path: &Path) -> Option<f64> {
 pub fn download(url: &str, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("キャッシュフォルダーを作れませんでした: {}", dir.display()))?;
-    eprintln!("初回の動画取得をしています（1度だけ）: {url}");
+    eprintln!("動画を取得しています: {url}");
     let mut child = spawn_tool("yt-dlp", &download_args(url, dir))?;
     let status = child.wait().context("yt-dlp の終了を待てませんでした")?;
     if !status.success() {
@@ -224,6 +224,28 @@ pub fn download(url: &str, dir: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Download `url` into a staging folder inside `dir`, then install it only
+/// once the download succeeded. An existing cache is left untouched on failure.
+pub fn download_replacing(url: &str, dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("キャッシュフォルダーを作れませんでした: {}", dir.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".download-")
+        .tempdir_in(dir)
+        .context("取得用の一時フォルダーを作れませんでした")?;
+    download(url, staging.path())?;
+    let downloaded = crate::cache::find_video(staging.path()).ok_or_else(|| {
+        anyhow!(
+            "取得した動画が見つかりません（yt-dlp の出力を確認してください）: {}",
+            staging.path().display()
+        )
+    })?;
+    crate::cache::clear_media(dir)?;
+    let video = crate::cache::install_video(dir, &downloaded)?;
+    crate::cache::write_source(dir, url)?;
+    Ok(video)
 }
 
 /// Extract the audio track of `path` into `out` as WAV.
