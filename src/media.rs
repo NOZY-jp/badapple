@@ -231,21 +231,16 @@ pub fn download(url: &str, dir: &Path) -> Result<()> {
 pub fn download_replacing(url: &str, dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("キャッシュフォルダーを作れませんでした: {}", dir.display()))?;
+    crate::cache::clean_staging(dir);
     let staging = tempfile::Builder::new()
-        .prefix(".download-")
+        .prefix(crate::cache::STAGING_PREFIX)
         .tempdir_in(dir)
         .context("取得用の一時フォルダーを作れませんでした")?;
     download(url, staging.path())?;
-    let downloaded = crate::cache::find_video(staging.path()).ok_or_else(|| {
-        anyhow!(
-            "取得した動画が見つかりません（yt-dlp の出力を確認してください）: {}",
-            staging.path().display()
-        )
-    })?;
-    crate::cache::clear_media(dir)?;
-    let video = crate::cache::install_video(dir, &downloaded)?;
-    crate::cache::write_source(dir, url)?;
-    Ok(video)
+    // Record the source before anything lands in the cache, so a failure here
+    // leaves the previous video and its record untouched.
+    crate::cache::write_source(staging.path(), url)?;
+    crate::cache::install_download(dir, staging.path())
 }
 
 /// Extract the audio track of `path` into `out` as WAV.

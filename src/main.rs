@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cli::Cli;
@@ -69,28 +69,13 @@ fn prepare_sources(cli: &Cli) -> Result<Sources> {
     }
 
     let dir = media::runtime_cache_dir()?;
-    if cli.refresh && dir.is_dir() {
-        std::fs::remove_dir_all(&dir)
-            .with_context(|| format!("キャッシュを消せませんでした: {}", dir.display()))?;
-    }
-    // Reuse the cache only when it came from the URL this run asked for; a
-    // legacy cache with no source record is fine for the default URL.
     let requested = cli.source_url();
-    let reused = cache::cache_hit(&dir, &requested, cli::DEFAULT_URL);
-    let video = if reused {
-        cache::find_video(&dir).ok_or_else(|| {
-            anyhow!(
-                "キャッシュの動画を見つけられませんでした: {}",
-                dir.display()
-            )
-        })?
-    } else {
-        media::download_replacing(&requested, &dir)?
-    };
+    let acquired = acquire_video(&dir, &requested, cli.refresh, media::download_replacing)?;
+    let video = acquired.video;
     let mut wav = None;
     if !cli.no_audio {
         let path = cache::audio_path(&dir);
-        if cache::audio_needs_extract(reused, cache::is_cached(&dir)) {
+        if cache::audio_needs_extract(acquired.reused, cache::is_cached(&dir)) {
             media::extract_wav(&video, &path)?;
         }
         wav = Some(path);
@@ -100,6 +85,55 @@ fn prepare_sources(cli: &Cli) -> Result<Sources> {
         wav,
         _temp: None,
     })
+}
+
+/// The video to play and whether it came from the existing cache.
+struct Acquired {
+    video: PathBuf,
+    reused: bool,
+}
+
+/// Cache decision for a playback run. The default URL lives in the CLI layer,
+/// so the cache module stays free of it.
+fn decide_cache(dir: &Path, requested: &str) -> cache::SourceDecision {
+    cache::decide_source(dir, requested, cli::DEFAULT_URL)
+}
+
+/// Play from the cache when it matches `requested`, otherwise download. The
+/// download step is injected so the branch is testable without ffmpeg/yt-dlp.
+fn acquire_video(
+    dir: &Path,
+    requested: &str,
+    refresh: bool,
+    download: impl FnOnce(&str, &Path) -> Result<PathBuf>,
+) -> Result<Acquired> {
+    cache::clean_staging(dir);
+    let decision = if refresh {
+        cache::SourceDecision::Refetch
+    } else {
+        decide_cache(dir, requested)
+    };
+    match decision {
+        cache::SourceDecision::Reuse => {
+            let video = cache::find_video(dir).ok_or_else(|| {
+                anyhow!(
+                    "キャッシュの動画を見つけられませんでした: {}",
+                    dir.display()
+                )
+            })?;
+            Ok(Acquired {
+                video,
+                reused: true,
+            })
+        }
+        cache::SourceDecision::Refetch => {
+            let video = download(requested, dir)?;
+            Ok(Acquired {
+                video,
+                reused: false,
+            })
+        }
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -382,6 +416,106 @@ mod tests {
             media::PixelFormat::from_color(true),
             media::PixelFormat::Rgb24
         );
+    }
+
+    fn seed_video(dir: &Path, source: Option<&str>) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("video.webm"), b"old").unwrap();
+        if let Some(url) = source {
+            cache::write_source(dir, url).unwrap();
+        }
+    }
+
+    /// A stand-in for `media::download_replacing` that never touches the network.
+    fn fake_download(video: &'static [u8]) -> impl FnOnce(&str, &Path) -> Result<PathBuf> {
+        move |url, dir| {
+            cache::clear_media(dir)?;
+            let path = dir.join("video.mp4");
+            std::fs::write(&path, video).unwrap();
+            cache::write_source(dir, url)?;
+            Ok(path)
+        }
+    }
+
+    fn never_download(_: &str, _: &Path) -> Result<PathBuf> {
+        panic!("the cache matched, so no download may run");
+    }
+
+    #[test]
+    fn acquire_reuses_a_cache_with_the_same_source() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_video(dir.path(), Some(cli::DEFAULT_URL));
+        let acquired = acquire_video(dir.path(), cli::DEFAULT_URL, false, never_download).unwrap();
+        assert!(acquired.reused);
+        assert_eq!(acquired.video, dir.path().join("video.webm"));
+    }
+
+    #[test]
+    fn acquire_refetches_when_the_source_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_video(dir.path(), Some("https://example.com/old"));
+        let acquired = acquire_video(
+            dir.path(),
+            "https://example.com/new",
+            false,
+            fake_download(b"new"),
+        )
+        .unwrap();
+        assert!(!acquired.reused);
+        assert_eq!(acquired.video, dir.path().join("video.mp4"));
+        assert_eq!(std::fs::read(&acquired.video).unwrap(), b"new");
+        assert_eq!(
+            cache::read_source(dir.path()).as_deref(),
+            Some("https://example.com/new")
+        );
+    }
+
+    #[test]
+    fn acquire_reuses_a_legacy_cache_for_the_default_url() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_video(dir.path(), None);
+        let acquired = acquire_video(dir.path(), cli::DEFAULT_URL, false, never_download).unwrap();
+        assert!(acquired.reused);
+        assert_eq!(acquired.video, dir.path().join("video.webm"));
+    }
+
+    #[test]
+    fn acquire_refetches_a_legacy_cache_for_an_explicit_url() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_video(dir.path(), None);
+        let acquired = acquire_video(
+            dir.path(),
+            "https://example.com/explicit",
+            false,
+            fake_download(b"new"),
+        )
+        .unwrap();
+        assert!(!acquired.reused);
+        assert_eq!(acquired.video, dir.path().join("video.mp4"));
+        assert_eq!(
+            cache::read_source(dir.path()).as_deref(),
+            Some("https://example.com/explicit")
+        );
+    }
+
+    #[test]
+    fn acquire_downloads_when_there_is_no_cache_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let acquired =
+            acquire_video(dir.path(), cli::DEFAULT_URL, false, fake_download(b"new")).unwrap();
+        assert!(!acquired.reused);
+        assert_eq!(std::fs::read(&acquired.video).unwrap(), b"new");
+    }
+
+    #[test]
+    fn refresh_downloads_even_when_the_source_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_video(dir.path(), Some(cli::DEFAULT_URL));
+        let acquired =
+            acquire_video(dir.path(), cli::DEFAULT_URL, true, fake_download(b"new")).unwrap();
+        assert!(!acquired.reused);
+        assert_eq!(std::fs::read(&acquired.video).unwrap(), b"new");
     }
 
     #[test]

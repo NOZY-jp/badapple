@@ -11,6 +11,12 @@ pub const VIDEO_STEM: &str = "video";
 pub const AUDIO_FILE: &str = "audio.wav";
 /// Cache file name holding the URL the video was downloaded from.
 pub const SOURCE_FILE: &str = "source.txt";
+/// Prefix of the temporary folder a download is staged in.
+pub const STAGING_PREFIX: &str = ".download-";
+/// Prefix of the in-cache name a new video rests under during install.
+const PENDING_VIDEO_PREFIX: &str = ".video-new.";
+/// Prefix of the in-cache name an old video is parked under during install.
+const BACKUP_VIDEO_PREFIX: &str = ".video-old.";
 
 /// Video container extensions accepted for a cached download.
 pub const VIDEO_EXTENSIONS: [&str; 4] = ["mp4", "webm", "mkv", "mov"];
@@ -118,6 +124,50 @@ pub fn audio_needs_extract(cache_reused: bool, fully_cached: bool) -> bool {
     !cache_reused || !fully_cached
 }
 
+/// What a run should do with the cache, decided without touching the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceDecision {
+    /// The cache already came from the requested URL (or is a legacy cache
+    /// played with the default URL), so it can be played as is.
+    Reuse,
+    /// The cache is missing or came from another URL: download again.
+    Refetch,
+}
+
+/// Decide whether `dir` may be reused for `requested`.
+pub fn decide_source(dir: &Path, requested: &str, default_url: &str) -> SourceDecision {
+    if cache_hit(dir, requested, default_url) {
+        SourceDecision::Reuse
+    } else {
+        SourceDecision::Refetch
+    }
+}
+
+/// Remove leftover staging folders of an interrupted download. Best effort:
+/// a failure here must never stop playback.
+pub fn clean_staging(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// True for cache entries that hold a downloaded video (`video.mp4`, ...).
+fn is_video_name(name: &str) -> bool {
+    name.to_lowercase().starts_with(&format!("{VIDEO_STEM}."))
+}
+
 /// Remove cached videos and audio before installing a new download. The source
 /// record and unrelated files are left alone; a missing directory is fine.
 pub fn clear_media(dir: &Path) -> Result<()> {
@@ -136,9 +186,8 @@ pub fn clear_media(dir: &Path) -> Result<()> {
         if !path.is_file() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        let is_video = name.starts_with(&format!("{VIDEO_STEM}."));
-        if is_video || name == AUDIO_FILE {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_video_name(&name) || name.eq_ignore_ascii_case(AUDIO_FILE) {
             std::fs::remove_file(&path).map_err(|error| {
                 anyhow!(
                     "古いキャッシュを消せませんでした: {}: {error}",
@@ -148,6 +197,123 @@ pub fn clear_media(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Move a file within the cache directory, replacing the target if needed.
+fn move_file(from: &Path, to: &Path) -> Result<()> {
+    if to.exists() {
+        std::fs::remove_file(to).map_err(|error| {
+            anyhow!("古いファイルを消せませんでした: {}: {error}", to.display())
+        })?;
+    }
+    if std::fs::rename(from, to).is_err() {
+        std::fs::copy(from, to).map_err(|error| {
+            anyhow!("ファイルを設置できませんでした: {}: {error}", to.display())
+        })?;
+        let _ = std::fs::remove_file(from);
+    }
+    Ok(())
+}
+
+/// Park the previous videos under `.video-old.*` so the swap can be undone.
+fn backup_videos(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(backups);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_video_name(&name) {
+            continue;
+        }
+        let backup = dir.join(format!("{BACKUP_VIDEO_PREFIX}{name}"));
+        if let Err(error) = move_file(&path, &backup) {
+            restore_backups(&backups);
+            return Err(error);
+        }
+        backups.push((backup, path));
+    }
+    Ok(backups)
+}
+
+/// Undo `backup_videos` (best effort, in reverse order).
+fn restore_backups(backups: &[(PathBuf, PathBuf)]) {
+    for (backup, original) in backups.iter().rev() {
+        let _ = move_file(backup, original);
+    }
+}
+
+/// Put the source record back to what it was before the install attempt.
+fn restore_source(dir: &Path, saved: Option<&str>) {
+    match saved {
+        Some(url) => {
+            let _ = write_source(dir, url);
+        }
+        None => {
+            let _ = std::fs::remove_file(source_path(dir));
+        }
+    }
+}
+
+/// Install a finished download from `staging` into `dir`: the new video enters
+/// the cache before the old media goes away, the source record is installed
+/// last, and a failed record install rolls the video swap back.
+pub fn install_download(dir: &Path, staging: &Path) -> Result<PathBuf> {
+    install_download_with(dir, staging, |dir, staging| {
+        move_file(&source_path(staging), &source_path(dir))
+    })
+}
+
+/// `install_download` with the source-record step injectable for tests.
+fn install_download_with<F>(dir: &Path, staging: &Path, install_source: F) -> Result<PathBuf>
+where
+    F: FnOnce(&Path, &Path) -> Result<()>,
+{
+    let downloaded = find_video(staging)
+        .ok_or_else(|| anyhow!("取得した動画が見つかりません: {}", staging.display()))?;
+    if !source_path(staging).is_file() {
+        return Err(anyhow!(
+            "取得元 URL の記録が無いため設置しません: {}",
+            staging.display()
+        ));
+    }
+    let ext = downloaded
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_else(|| "mp4".to_string());
+    let pending = staging.join(format!("{PENDING_VIDEO_PREFIX}{ext}"));
+    move_file(&downloaded, &pending)?;
+    // The new video enters the cache folder before any old media is touched.
+    let pending = install_video(dir, &pending)?;
+    let saved_source = read_source(dir);
+    let backups = backup_videos(dir)?;
+    let target = dir.join(format!("{VIDEO_STEM}.{ext}"));
+
+    if let Err(error) = clear_media(dir).and_then(|()| move_file(&pending, &target)) {
+        let _ = std::fs::remove_file(&pending);
+        restore_backups(&backups);
+        return Err(error);
+    }
+
+    if let Err(error) = install_source(dir, staging) {
+        // Never leave a new video paired with the old source record.
+        let _ = std::fs::remove_file(&target);
+        restore_backups(&backups);
+        restore_source(dir, saved_source.as_deref());
+        return Err(
+            error.context("取得元 URL の記録を設置できなかったため、新しい動画を取り消しました")
+        );
+    }
+
+    for (backup, _) in &backups {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(target)
 }
 
 /// Move a freshly downloaded video into the cache directory.
@@ -374,5 +540,138 @@ mod tests {
         let installed = install_video(dir.path(), &path).unwrap();
         assert_eq!(installed, path);
         assert_eq!(std::fs::read(&installed).unwrap(), b"same");
+    }
+
+    #[test]
+    fn decide_source_table() {
+        use crate::cli::DEFAULT_URL;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            decide_source(dir.path(), DEFAULT_URL, DEFAULT_URL),
+            SourceDecision::Refetch,
+            "no video means refetch"
+        );
+        std::fs::write(dir.path().join("video.webm"), b"x").unwrap();
+        assert_eq!(
+            decide_source(dir.path(), DEFAULT_URL, DEFAULT_URL),
+            SourceDecision::Reuse,
+            "legacy cache + default URL"
+        );
+        assert_eq!(
+            decide_source(dir.path(), "https://example.com/other", DEFAULT_URL),
+            SourceDecision::Refetch,
+            "legacy cache + explicit URL"
+        );
+        write_source(dir.path(), "https://example.com/other").unwrap();
+        assert_eq!(
+            decide_source(dir.path(), "https://example.com/other", DEFAULT_URL),
+            SourceDecision::Reuse,
+            "matching source"
+        );
+        assert_eq!(
+            decide_source(dir.path(), DEFAULT_URL, DEFAULT_URL),
+            SourceDecision::Refetch,
+            "mismatching source"
+        );
+    }
+
+    #[test]
+    fn clean_staging_removes_leftovers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("video.webm"), b"keep").unwrap();
+        let leftover = dir.path().join(format!("{STAGING_PREFIX}abc"));
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("video.mp4"), b"junk").unwrap();
+        let stray = dir.path().join(format!("{STAGING_PREFIX}stray"));
+        std::fs::write(&stray, b"junk").unwrap();
+
+        clean_staging(dir.path());
+
+        assert!(!leftover.exists());
+        assert!(!stray.exists());
+        assert!(dir.path().join("video.webm").is_file());
+    }
+
+    #[test]
+    fn install_download_moves_video_and_source_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("video.webm"), b"old").unwrap();
+        std::fs::write(audio_path(dir.path()), b"old audio").unwrap();
+        write_source(dir.path(), "https://example.com/old").unwrap();
+        std::fs::write(staging.path().join("video.mp4"), b"new").unwrap();
+        write_source(staging.path(), "https://example.com/new").unwrap();
+
+        let installed = install_download(dir.path(), staging.path()).unwrap();
+
+        assert_eq!(installed, dir.path().join("video.mp4"));
+        assert_eq!(std::fs::read(&installed).unwrap(), b"new");
+        assert!(!dir.path().join("video.webm").exists());
+        assert!(!audio_path(dir.path()).exists(), "old audio must go");
+        assert_eq!(
+            read_source(dir.path()).as_deref(),
+            Some("https://example.com/new")
+        );
+        assert!(
+            !dir.path().join(".video-new.mp4").exists(),
+            "pending file must be renamed away"
+        );
+    }
+
+    #[test]
+    fn install_download_without_a_staged_source_record_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("video.webm"), b"old").unwrap();
+        write_source(dir.path(), "https://example.com/old").unwrap();
+        std::fs::write(staging.path().join("video.mp4"), b"new").unwrap();
+
+        assert!(install_download(dir.path(), staging.path()).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join("video.webm")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            read_source(dir.path()).as_deref(),
+            Some("https://example.com/old")
+        );
+    }
+
+    #[test]
+    fn a_failed_source_record_never_pairs_a_new_video_with_the_old_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("video.webm"), b"old").unwrap();
+        write_source(dir.path(), "https://example.com/old").unwrap();
+        std::fs::write(staging.path().join("video.mp4"), b"new").unwrap();
+        write_source(staging.path(), "https://example.com/new").unwrap();
+
+        let result = install_download_with(dir.path(), staging.path(), |_, _| {
+            Err(anyhow!("injected source install failure"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(
+            find_video(dir.path()),
+            Some(dir.path().join("video.webm")),
+            "the old video must come back, never a new one with the old source"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("video.webm")).unwrap(),
+            b"old"
+        );
+        assert!(!dir.path().join("video.mp4").exists());
+        assert!(!dir.path().join(".video-new.mp4").exists());
+        assert_eq!(
+            read_source(dir.path()).as_deref(),
+            Some("https://example.com/old")
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(BACKUP_VIDEO_PREFIX))
+            .collect();
+        assert!(leftovers.is_empty(), "no parked files left: {leftovers:?}");
     }
 }
